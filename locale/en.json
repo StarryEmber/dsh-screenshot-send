@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Screenshot & send",
+    "description": "Adds Screenshot & send to the composer + menu: hide the DSH window, pick a screen region, and stage the screenshot in the composer.",
+    "detail": "docs/DETAIL.md"
+  }
+}

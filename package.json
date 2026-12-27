@@ -1,0 +1,57 @@
+{
+  "name": "@local/dsh-screenshot-send",
+  "version": "1.0.1",
+  "private": true,
+  "description": "Adds a Screenshot & send action to the DSH composer + menu; hides the DSH window while you pick a screen region.",
+  "type": "module",
+  "license": "MIT",
+  "author": "StarryEmber",
+  "keywords": [
+    "dsh-plugin",
+    "dsh-bundle",
+    "deepseek-harness",
+    "screenshot"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/StarryEmber/dsh-screenshot-send.git"
+  },
+  "homepage": "https://github.com/StarryEmber/dsh-screenshot-send#readme",
+  "bugs": {
+    "url": "https://github.com/StarryEmber/dsh-screenshot-send/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "scripts/capture.ps1",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-commands",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": "^0.4.0-rc.1"
+  }
+}
