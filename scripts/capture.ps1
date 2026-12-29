@@ -1,13 +1,22 @@
 param(
-  [Parameter(Mandatory = $true)][string]$OutFile,
+  [string]$OutFile = '',
   [string]$ErrorFile = '',
   [string]$Hint = 'Drag to select - Double-click or Enter for full screen - Right-click or Esc to cancel',
-  [string]$AutoRect = ''
+  [string]$AutoRect = '',
+  [switch]$Server
 )
 
 # ASCII-only on purpose: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
 # All localized UI text arrives through -Hint (Unicode argv), and errors are
 # written to -ErrorFile as UTF-8.
+#
+# Two modes:
+#   -Server absent : one-shot capture (legacy path, also the Host's fallback).
+#   -Server present: stay alive after compiling the helper once, print READY on
+#                    stdout, then answer one base64(JSON) command per stdin line
+#                    with RESULT <code> (0 = PNG written, 2 = canceled, 1 = error).
+#                    The Host keeps this process warm so a click pays neither
+#                    PowerShell startup nor the Add-Type compilation again.
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -52,6 +61,15 @@ public static class SnipNative
         catch { return ""; }
     }
 
+    private static string CachedProcessName(uint pid, Dictionary<uint, string> cache)
+    {
+        string name;
+        if (cache.TryGetValue(pid, out name)) return name;
+        name = ProcessName(pid);
+        cache[pid] = name;
+        return name;
+    }
+
     private static IntPtr Root(IntPtr h)
     {
         if (h == IntPtr.Zero) return IntPtr.Zero;
@@ -68,11 +86,12 @@ public static class SnipNative
     {
         var list = new List<IntPtr>();
         var seen = new HashSet<IntPtr>();
+        var names = new Dictionary<uint, string>();
         if (foregroundRoot != IntPtr.Zero && IsWindowVisible(foregroundRoot) && GetWindowTextLength(foregroundRoot) > 0)
         {
             uint pid;
             GetWindowThreadProcessId(foregroundRoot, out pid);
-            string name = ProcessName(pid);
+            string name = CachedProcessName(pid, names);
             if (!name.Equals("explorer", StringComparison.OrdinalIgnoreCase)
                 && !name.Equals("Progman", StringComparison.OrdinalIgnoreCase))
             {
@@ -84,12 +103,14 @@ public static class SnipNative
         {
             if (!IsWindowVisible(h) || GetWindowTextLength(h) == 0) return true;
             if ((GetWindowLong(h, -20) & 0x80) != 0) return true;
+            IntPtr r = Root(h);
+            if (r == IntPtr.Zero || !IsWindowVisible(r) || seen.Contains(r)) return true;
             uint pid;
-            GetWindowThreadProcessId(h, out pid);
-            if (ProcessName(pid).Equals("DeepSeek Harness", StringComparison.OrdinalIgnoreCase))
+            GetWindowThreadProcessId(r, out pid);
+            if (CachedProcessName(pid, names).Equals("DeepSeek Harness", StringComparison.OrdinalIgnoreCase))
             {
-                IntPtr r = Root(h);
-                if (r != IntPtr.Zero && IsWindowVisible(r) && seen.Add(r)) list.Add(r);
+                seen.Add(r);
+                list.Add(r);
             }
             return true;
         }, IntPtr.Zero);
@@ -99,6 +120,15 @@ public static class SnipNative
     public static void Hide(IntPtr[] handles)
     {
         foreach (IntPtr h in handles) ShowWindowAsync(h, 0);
+    }
+
+    public static bool AnyVisible(IntPtr[] handles)
+    {
+        foreach (IntPtr h in handles)
+        {
+            if (h != IntPtr.Zero && IsWindow(h) && IsWindowVisible(h)) return true;
+        }
+        return false;
     }
 
     public static void Restore(IntPtr[] handles, IntPtr foregroundRoot)
@@ -293,84 +323,160 @@ public sealed class DshSnippingForm : Form
 }
 "@
 
-$exitCode = 0
-$form = $null
-$bitmap = $null
-$handles = @()
-$foregroundRoot = [IntPtr]::Zero
+function Invoke-DshCapture {
+    param(
+        [string]$OutFile,
+        [string]$ErrorFile = '',
+        [string]$Hint = '',
+        [string]$AutoRect = ''
+    )
 
-try {
-    [SnipNative]::EnableDpiAwareness()
-    $foregroundRoot = [SnipNative]::ForegroundRoot()
-    $handles = [SnipNative]::CollectHideHandles($foregroundRoot)
-    [SnipNative]::Hide($handles)
-    Start-Sleep -Milliseconds 260
+    $exitCode = 0
+    $form = $null
+    $bitmap = $null
+    $handles = @()
+    $foregroundRoot = [IntPtr]::Zero
+    $restored = $false
 
-    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    if ($vs.Width -lt 1 -or $vs.Height -lt 1) { throw 'No desktop bounds available' }
-
-    $bitmap = New-Object System.Drawing.Bitmap($vs.Width, $vs.Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     try {
-        $graphics.CopyFromScreen($vs.Left, $vs.Top, 0, 0, (New-Object System.Drawing.Size($vs.Width, $vs.Height)), [System.Drawing.CopyPixelOperation]::SourceCopy)
+        $foregroundRoot = [SnipNative]::ForegroundRoot()
+        $handles = [SnipNative]::CollectHideHandles($foregroundRoot)
+        [SnipNative]::Hide($handles)
+        # ShowWindowAsync posts the hide request. Wait until the windows really
+        # report hidden (usually 10-30 ms), then give DWM enough time to
+        # present the desktop beneath them: 150 ms measured from the report
+        # (35, 65 and 95 ms were not enough on this machine, leaving a DSH
+        # ghost frame in the snapshot).
+        $deadline = [DateTime]::UtcNow.AddMilliseconds(400)
+        while ([SnipNative]::AnyVisible($handles) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 4
+        }
+        Start-Sleep -Milliseconds 150
+
+        $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+        if ($vs.Width -lt 1 -or $vs.Height -lt 1) { throw 'No desktop bounds available' }
+
+        $bitmap = New-Object System.Drawing.Bitmap($vs.Width, $vs.Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $graphics.CopyFromScreen($vs.Left, $vs.Top, 0, 0, (New-Object System.Drawing.Size($vs.Width, $vs.Height)), [System.Drawing.CopyPixelOperation]::SourceCopy)
+        }
+        finally {
+            $graphics.Dispose()
+        }
+
+        $rect = New-Object System.Drawing.Rectangle(0, 0, 0, 0)
+        if ($AutoRect -eq 'full') {
+            $rect = New-Object System.Drawing.Rectangle(0, 0, $vs.Width, $vs.Height)
+        }
+        elseif ($AutoRect -match '^(-?\d+),(-?\d+),(\d+),(\d+)$') {
+            $rect = New-Object System.Drawing.Rectangle([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4])
+        }
+        else {
+            $form = New-Object DshSnippingForm($bitmap, $vs, $Hint)
+            $dialogResult = $form.ShowDialog()
+            if ($dialogResult -eq [System.Windows.Forms.DialogResult]::OK -and $form.HasResult) {
+                $rect = $form.ResultRect
+            }
+            else {
+                $exitCode = 2
+            }
+            try { $form.Dispose() } catch { }
+            $form = $null
+        }
+
+        # The screen grab is done and any picker is closed: bring DSH back now,
+        # before the PNG encode, so the window returns the moment the user
+        # finishes the selection instead of waiting for the encode.
+        if ($handles.Length -gt 0) {
+            [SnipNative]::Restore($handles, $foregroundRoot)
+            $restored = $true
+        }
+
+        if ($exitCode -eq 0) {
+            $rect = [System.Drawing.Rectangle]::Intersect((New-Object System.Drawing.Rectangle(0, 0, $vs.Width, $vs.Height)), $rect)
+            if ($rect.Width -lt 1 -or $rect.Height -lt 1) {
+                $exitCode = 2
+            }
+            else {
+                $crop = New-Object System.Drawing.Bitmap($rect.Width, $rect.Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+                $cropGraphics = [System.Drawing.Graphics]::FromImage($crop)
+                try {
+                    $cropGraphics.DrawImage($bitmap, (New-Object System.Drawing.Rectangle(0, 0, $rect.Width, $rect.Height)), $rect, [System.Drawing.GraphicsUnit]::Pixel)
+                }
+                finally {
+                    $cropGraphics.Dispose()
+                }
+                try {
+                    $crop.Save($OutFile, [System.Drawing.Imaging.ImageFormat]::Png)
+                }
+                finally {
+                    $crop.Dispose()
+                }
+            }
+        }
+    }
+    catch {
+        $exitCode = 1
+        $message = $_.Exception.Message
+        if ($ErrorFile) {
+            try { [System.IO.File]::WriteAllText($ErrorFile, $message, (New-Object System.Text.UTF8Encoding($false))) } catch { }
+        }
+        [Console]::Error.WriteLine($message)
     }
     finally {
-        $graphics.Dispose()
+        if ($form) { try { $form.Dispose() } catch { } }
+        if ($bitmap) { try { $bitmap.Dispose() } catch { } }
+        if (-not $restored -and $handles.Length -gt 0) { [SnipNative]::Restore($handles, $foregroundRoot) }
     }
 
-    $rect = New-Object System.Drawing.Rectangle(0, 0, 0, 0)
-    if ($AutoRect -eq 'full') {
-        $rect = New-Object System.Drawing.Rectangle(0, 0, $vs.Width, $vs.Height)
-    }
-    elseif ($AutoRect -match '^(-?\d+),(-?\d+),(\d+),(\d+)$') {
-        $rect = New-Object System.Drawing.Rectangle([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4])
-    }
-    else {
-        $form = New-Object DshSnippingForm($bitmap, $vs, $Hint)
-        $dialogResult = $form.ShowDialog()
-        if ($dialogResult -eq [System.Windows.Forms.DialogResult]::OK -and $form.HasResult) {
-            $rect = $form.ResultRect
-        }
-        else {
-            $exitCode = 2
-        }
-    }
-
-    if ($exitCode -eq 0) {
-        $rect = [System.Drawing.Rectangle]::Intersect((New-Object System.Drawing.Rectangle(0, 0, $vs.Width, $vs.Height)), $rect)
-        if ($rect.Width -lt 1 -or $rect.Height -lt 1) {
-            $exitCode = 2
-        }
-        else {
-            $crop = New-Object System.Drawing.Bitmap($rect.Width, $rect.Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-            $cropGraphics = [System.Drawing.Graphics]::FromImage($crop)
-            try {
-                $cropGraphics.DrawImage($bitmap, (New-Object System.Drawing.Rectangle(0, 0, $rect.Width, $rect.Height)), $rect, [System.Drawing.GraphicsUnit]::Pixel)
-            }
-            finally {
-                $cropGraphics.Dispose()
-            }
-            try {
-                $crop.Save($OutFile, [System.Drawing.Imaging.ImageFormat]::Png)
-            }
-            finally {
-                $crop.Dispose()
-            }
-        }
-    }
-}
-catch {
-    $exitCode = 1
-    $message = $_.Exception.Message
-    if ($ErrorFile) {
-        try { [System.IO.File]::WriteAllText($ErrorFile, $message, (New-Object System.Text.UTF8Encoding($false))) } catch { }
-    }
-    [Console]::Error.WriteLine($message)
-}
-finally {
-    if ($form) { try { $form.Dispose() } catch { } }
-    if ($bitmap) { try { $bitmap.Dispose() } catch { } }
-    if ($handles.Length -gt 0) { [SnipNative]::Restore($handles, $foregroundRoot) }
+    return $exitCode
 }
 
-exit $exitCode
+[SnipNative]::EnableDpiAwareness()
+
+if ($Server) {
+    # Warm resident mode: compile once, then serve capture commands over stdin.
+    [Console]::Out.WriteLine('READY')
+    [Console]::Out.Flush()
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    while ($true) {
+        $line = [Console]::In.ReadLine()
+        if ($null -eq $line) { break }
+        $line = $line.Trim()
+        if ($line.Length -eq 0) { continue }
+        if ($line -eq 'EXIT') { break }
+
+        $OutFile = ''
+        $ErrorFile = ''
+        $Hint = ''
+        $AutoRect = ''
+        $code = 1
+        try {
+            $json = $utf8.GetString([Convert]::FromBase64String($line))
+            $request = $json | ConvertFrom-Json
+            $OutFile = [string]$request.out
+            $ErrorFile = [string]$request.err
+            $Hint = [string]$request.hint
+            $AutoRect = [string]$request.autoRect
+            if (-not $OutFile) { throw 'Capture request has no output file' }
+            $code = Invoke-DshCapture -OutFile $OutFile -ErrorFile $ErrorFile -Hint $Hint -AutoRect $AutoRect
+        }
+        catch {
+            $code = 1
+            if ($ErrorFile) {
+                try { [System.IO.File]::WriteAllText($ErrorFile, $_.Exception.Message, $utf8) } catch { }
+            }
+        }
+        [Console]::Out.WriteLine('RESULT ' + $code)
+        [Console]::Out.Flush()
+    }
+    exit 0
+}
+
+if (-not $OutFile) {
+    [Console]::Error.WriteLine('OutFile is required')
+    exit 1
+}
+
+exit (Invoke-DshCapture -OutFile $OutFile -ErrorFile $ErrorFile -Hint $Hint -AutoRect $AutoRect)

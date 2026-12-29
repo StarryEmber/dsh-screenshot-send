@@ -3,6 +3,10 @@
 // gains "Screenshot & send". Running it asks the Host to hide the DSH window,
 // open a region picker over the desktop, and return the cropped PNG; the PNG is
 // then staged as a normal draft image attachment through ui-conversation.
+//
+// It also adds a direct round screenshot button to the composer tool row,
+// right after the "+" trigger and before the permission chip, so the feature
+// is one click away. The menu contribution stays for /screenshot and search.
 
 window.__ModuleLoader__.load({
   id: '@local/dsh-screenshot-send',
@@ -12,6 +16,9 @@ window.__ModuleLoader__.load({
 
     const CAPTURE_PATH = '/screenshot-send/capture'
     const COMMAND_NAME = 'screenshot'
+    const SLOT_ID = 'screenshot-send'
+    const BUTTON_CLASS = 'dsh-screenshot-send-btn'
+    const SPINNER_CLASS = 'dsh-screenshot-send-spinner'
 
     const TEXT = {
       zh: {
@@ -52,6 +59,63 @@ window.__ModuleLoader__.load({
         h('circle', { cx: 12, cy: 14, r: 3.6 }),
       )
     }
+
+    function SpinnerIcon(props) {
+      const size = (props && props.size) || 16
+      return h('svg', {
+        viewBox: '0 0 24 24',
+        width: size,
+        height: size,
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 2,
+        strokeLinecap: 'round',
+        'aria-hidden': true,
+        className: SPINNER_CLASS,
+      }, h('path', { d: 'M12 3a9 9 0 1 0 9 9' }))
+    }
+
+    // Mirrors the composer's own 32px circular trigger (the "+" button). The
+    // order rules put this button right after "+" and before the permission
+    // chip (the .modes container that owns conversation.input.permission),
+    // while sibling entries of conversation.input.left stay after both. They
+    // are scoped to the composer card and simply stop matching if a future
+    // DSH changes that structure; the button then keeps the official
+    // conversation.input.left position instead of breaking.
+    const STYLE = [
+      '.' + BUTTON_CLASS + ' {',
+      '  display: grid;',
+      '  place-items: center;',
+      '  flex: none;',
+      '  width: 32px;',
+      '  height: 32px;',
+      '  padding: 0;',
+      '  border: none;',
+      '  border-radius: 999px;',
+      '  background: var(--dsw-specific-selector, var(--dsw-alias-bg-layer-2));',
+      '  color: var(--dsw-alias-label-primary);',
+      '  cursor: pointer;',
+      '}',
+      '@media (hover: hover) {',
+      '  .' + BUTTON_CLASS + ':hover:not(:disabled) {',
+      '    background: var(--dsw-alias-interactive-bg-hover-solid, var(--dsw-alias-bg-layer-2));',
+      '  }',
+      '}',
+      '.' + BUTTON_CLASS + ':focus-visible {',
+      '  outline: none;',
+      '  box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));',
+      '}',
+      '.' + BUTTON_CLASS + ':disabled {',
+      '  color: var(--dsw-alias-label-dimmed, var(--dsw-alias-label-secondary));',
+      '  opacity: 0.45;',
+      '  cursor: default;',
+      '}',
+      '.' + BUTTON_CLASS + '[aria-busy="true"] { cursor: progress; }',
+      '.' + SPINNER_CLASS + ' { animation: dsh-screenshot-send-spin 0.9s linear infinite; }',
+      '@keyframes dsh-screenshot-send-spin { to { transform: rotate(360deg); } }',
+      '[data-composer-card] div:has(> [data-slot="conversation.input.permission"]) { order: 2; }',
+      '[data-composer-card] div:has(> [data-slot="conversation.input.permission"]) ~ [data-slot="conversation.input.left"] > [data-slot-item] > * { order: 3; }',
+    ].join('\n')
 
     function languageOf(ctx) {
       try {
@@ -153,7 +217,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['commandUi', 'sessions', 'locale'],
+      inject: ['slots', 'commandUi', 'sessions', 'locale'],
       apply(ctx) {
         let busy = false
 
@@ -169,13 +233,12 @@ window.__ModuleLoader__.load({
           ui: {
             kind: 'action',
             run(session) {
-              void runCapture(session)
+              void runCapture(session.sessionId)
             },
           },
         }
 
-        async function runCapture(session) {
-          const sessionId = session.sessionId
+        async function runCapture(sessionId, setLocalBusy) {
           const lang = languageOf(ctx)
           const text = TEXT[lang]
           let noticeTarget = undefined
@@ -197,56 +260,104 @@ window.__ModuleLoader__.load({
             }
 
             busy = true
-            const response = await fetch(CAPTURE_PATH, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ lang }),
-              cache: 'no-store',
-              credentials: 'same-origin',
-            })
+            if (typeof setLocalBusy === 'function') setLocalBusy(true)
+            try {
+              const response = await fetch(CAPTURE_PATH, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ lang }),
+                cache: 'no-store',
+                credentials: 'same-origin',
+              })
 
-            // The DSH window is visible again once the Host answers.
-            if (response.status === 204) {
-              input.notify('info', text.canceled)
-              return
-            }
-            const contentType = response.headers.get('content-type') || ''
-            if (!response.ok || !contentType.toLowerCase().includes('image/png')) {
-              const detail = await errorTextOf(response, text.failed)
-              input.notify('error', detail)
-              return
-            }
+              // The DSH window is visible again once the Host answers.
+              if (response.status === 204) {
+                input.notify('info', text.canceled)
+                return
+              }
+              const contentType = response.headers.get('content-type') || ''
+              if (!response.ok || !contentType.toLowerCase().includes('image/png')) {
+                const detail = await errorTextOf(response, text.failed)
+                input.notify('error', detail)
+                return
+              }
 
-            const blob = await response.blob()
-            const file = new File([blob], `screenshot-${Date.now()}.png`, { type: 'image/png' })
+              const blob = await response.blob()
+              const file = new File([blob], `screenshot-${Date.now()}.png`, { type: 'image/png' })
 
-            const conversation = ctx.get('conversation')
-            const currentBinding = bindingOf(ctx, sessionId)
-            const currentInput = currentBinding === undefined ? undefined : inputOf(ctx, currentBinding)
-            if (!conversation || typeof conversation.createDrafts !== 'function' || !currentInput) {
-              input.notify('error', text.unavailable)
-              return
-            }
-            noticeTarget = currentInput
+              const conversation = ctx.get('conversation')
+              const currentBinding = bindingOf(ctx, sessionId)
+              const currentInput = currentBinding === undefined ? undefined : inputOf(ctx, currentBinding)
+              if (!conversation || typeof conversation.createDrafts !== 'function' || !currentInput) {
+                input.notify('error', text.unavailable)
+                return
+              }
+              noticeTarget = currentInput
 
-            const drafts = conversation.createDrafts(sessionId, [file], true)
-            if (!currentInput.addAttachments(drafts.map(draft => draft.id))) {
-              for (const draft of drafts) conversation.releaseDraftAttachment(draft.id)
-              currentInput.notify('error', text.unavailable)
-              return
+              const drafts = conversation.createDrafts(sessionId, [file], true)
+              if (!currentInput.addAttachments(drafts.map(draft => draft.id))) {
+                for (const draft of drafts) conversation.releaseDraftAttachment(draft.id)
+                currentInput.notify('error', text.unavailable)
+                return
+              }
+              currentInput.focus()
+              currentInput.notify('info', text.added)
+            } finally {
+              busy = false
+              if (typeof setLocalBusy === 'function') setLocalBusy(false)
             }
-            currentInput.focus()
-            currentInput.notify('info', text.added)
           } catch (error) {
             const message = error instanceof Error && error.message ? `: ${error.message}` : ''
             if (noticeTarget) noticeTarget.notify('error', `${text.failed}${message}`)
-          } finally {
-            busy = false
           }
+        }
+
+        function ComposerScreenshotButton(props) {
+          const sessionId = props.sessionId
+          const useInput = props.useInput
+          const [capturing, setCapturing] = React.useState(false)
+          // Subscribe to the composer state so the enabled state follows it;
+          // the concrete availability is read live from the input facade.
+          useInput((state) => (state ? state.phase : undefined))
+          const lang = languageOf(ctx)
+          const text = TEXT[lang]
+          const binding = bindingOf(ctx, sessionId)
+          const input = binding === undefined ? undefined : inputOf(ctx, binding)
+          const available = canAcceptFiles(input)
+          const disabled = capturing || !available
+
+          return h(React.Fragment, null,
+            h('style', { key: 'style' }, STYLE),
+            h('button', {
+              key: 'button',
+              type: 'button',
+              className: BUTTON_CLASS,
+              'data-screenshot-send-button': '',
+              'aria-label': text.label,
+              'aria-busy': capturing ? 'true' : undefined,
+              title: capturing ? text.busy : text.description,
+              disabled,
+              // Inline so it wins over the order rule that pushes other
+              // conversation.input.left entries after the permission chip.
+              style: { order: 1 },
+              onClick() {
+                if (disabled) return
+                void runCapture(sessionId, setCapturing)
+              },
+            }, capturing
+              ? h(SpinnerIcon, { size: 16 })
+              : h(CameraIcon, { size: 16 })),
+          )
         }
 
         ctx.effect(() => ctx.commandUi.register(contribution), 'screenshot-send: command contribution')
         ctx.effect(() => placeInAddSection(ctx.get('inputTriggers'), COMMAND_NAME), 'screenshot-send: place command in Add section')
+        ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+          name: 'conversation.input.left',
+          id: SLOT_ID,
+          order: -10,
+          label: () => TEXT[languageOf(ctx)].label,
+        }, ComposerScreenshotButton))
       },
     }
   },

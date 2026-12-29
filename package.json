@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-screenshot-send",
-  "version": "1.0.1",
+  "version": "1.2.0",
   "private": true,
-  "description": "Adds a Screenshot & send action to the DSH composer + menu; hides the DSH window while you pick a screen region.",
+  "description": "Adds a screenshot button between + and the permission chip in the DSH composer (and Screenshot & send in the + menu); hides the DSH window while you pick a screen region.",
   "type": "module",
   "license": "MIT",
   "author": "StarryEmber",

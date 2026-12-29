@@ -4,6 +4,12 @@
 // the virtual desktop, let the user frame a region, restore the windows, and
 // answer with the cropped PNG bytes. The Client half turns those bytes into a
 // normal draft image attachment.
+//
+// Latency: a resident PowerShell helper compiles the C# picker once when the
+// plugin loads and then answers capture commands over stdin/stdout, so a click
+// no longer pays PowerShell startup or Add-Type compilation. If the helper
+// cannot start or dies, capture() falls back to a one-shot spawn of the same
+// script.
 
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -109,18 +115,179 @@ function runCaptureHelper(outFile, errorFile, hint) {
   })
 }
 
-async function capture(lang) {
+// Warm resident helper. Protocol (one line each):
+//   helper -> host : READY                 (once, after the C# helper compiled)
+//   host -> helper : base64(JSON) request  { out, err, hint, autoRect }
+//   helper -> host : RESULT <code>         (0 = PNG written, 2 = canceled, 1 = error)
+// The helper is single-flight by construction: the route's inFlight guard has
+// already admitted only one capture when capture() is called.
+function createCaptureHelper(pwsh) {
+  let child = null
+  let buffer = ''
+  let stderrTail = ''
+  let pending = null
+  let ready = false
+  let readyTimer = null
+  let disposed = false
+
+  function clearReadyTimer() {
+    if (readyTimer !== null) {
+      clearTimeout(readyTimer)
+      readyTimer = null
+    }
+  }
+
+  function failPending(error) {
+    const waiter = pending
+    pending = null
+    waiter?.reject(error)
+  }
+
+  function stop() {
+    clearReadyTimer()
+    ready = false
+    const proc = child
+    child = null
+    buffer = ''
+    if (proc && proc.exitCode === null) {
+      try { proc.stdin.write('EXIT\n') } catch { /* pipe already gone */ }
+      try { proc.stdin.end() } catch { /* pipe already gone */ }
+      try { proc.kill() } catch { /* already gone */ }
+    }
+    failPending(new Error('capture helper stopped'))
+  }
+
+  function onStdout(chunk) {
+    buffer += chunk
+    let index
+    while ((index = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, index).replace(/\r$/, '').trim()
+      buffer = buffer.slice(index + 1)
+      if (line === '') continue
+      if (line === 'READY') {
+        ready = true
+        clearReadyTimer()
+        continue
+      }
+      if (line.startsWith('RESULT ')) {
+        const code = Number(line.slice(7).trim())
+        const waiter = pending
+        pending = null
+        waiter?.resolve(Number.isFinite(code) ? code : 1)
+      }
+    }
+  }
+
+  function start() {
+    if (disposed || child) return
+    const proc = spawn(pwsh, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-STA',
+      '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+      '-File', CAPTURE_SCRIPT, '-Server',
+    ], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    child = proc
+    buffer = ''
+    stderrTail = ''
+    ready = false
+    clearReadyTimer()
+    // A helper that never becomes READY is stuck; retire it so the next
+    // capture starts a fresh one (and any waiter falls back to one-shot).
+    readyTimer = setTimeout(() => {
+      if (child === proc && !ready) stop()
+    }, 20000)
+    if (typeof readyTimer.unref === 'function') readyTimer.unref()
+
+    proc.stdout.setEncoding('utf8')
+    proc.stderr.setEncoding('utf8')
+    proc.stdout.on('data', onStdout)
+    proc.stderr.on('data', (chunk) => { stderrTail = (stderrTail + chunk).slice(-2000) })
+    proc.stdin.on('error', () => { /* surfaced through the exit handler */ })
+    proc.on('error', (error) => {
+      if (child === proc) {
+        clearReadyTimer()
+        child = null
+        ready = false
+      }
+      failPending(error)
+    })
+    proc.on('exit', (code, signal) => {
+      if (child === proc) {
+        clearReadyTimer()
+        child = null
+        ready = false
+      }
+      const detail = stderrTail.trim()
+      failPending(new Error(detail || `capture helper exited (${code ?? signal})`))
+    })
+  }
+
+  function capture(request) {
+    return new Promise((resolve, reject) => {
+      start()
+      const proc = child
+      if (!proc || !proc.stdin.writable) {
+        reject(new Error('capture helper is not running'))
+        return
+      }
+      pending = { resolve, reject }
+      const line = Buffer.from(JSON.stringify(request), 'utf8').toString('base64')
+      try {
+        proc.stdin.write(line + '\n')
+      } catch (error) {
+        pending = null
+        reject(error)
+      }
+    })
+  }
+
+  return {
+    start,
+    capture,
+    dispose() {
+      disposed = true
+      stop()
+    },
+    get stderrTail() {
+      return stderrTail
+    },
+  }
+}
+
+async function capture(helper, lang) {
   const text = ERRORS[lang] ?? ERRORS.zh
+  const hint = HINTS[lang] ?? HINTS.zh
   const dir = await mkdtemp(join(tmpdir(), 'dsh-screenshot-'))
   const outFile = join(dir, 'capture.png')
   const errorFile = join(dir, 'error.txt')
   try {
-    const result = await runCaptureHelper(outFile, errorFile, HINTS[lang] ?? HINTS.zh)
-    if (result.code === 2) return { status: 204 }
-    if (result.code !== 0) {
+    let code = 1
+    try {
+      code = await helper.capture({ out: outFile, err: errorFile, hint, autoRect: '' })
+    } catch (error) {
+      // Warm helper unavailable (spawn failure, crash, or stuck warm-up):
+      // fall back to the one-shot script so capture keeps working.
+      const warmError = error instanceof Error && error.message ? error.message : String(error)
+      const result = await runCaptureHelper(outFile, errorFile, hint)
+      if (result.code === 0) {
+        code = 0
+      } else {
+        if (result.code === 2) return { status: 204 }
+        let detail = ''
+        try { detail = (await readFile(errorFile, 'utf8')).trim() } catch { /* no sidecar */ }
+        if (!detail) detail = result.stderr.trim()
+        if (!detail) detail = warmError
+        return { status: 500, error: detail ? `${text.failed}: ${detail.slice(0, 500)}` : text.failed }
+      }
+    }
+
+    if (code === 2) return { status: 204 }
+    if (code !== 0) {
       let detail = ''
       try { detail = (await readFile(errorFile, 'utf8')).trim() } catch { /* no sidecar */ }
-      if (!detail) detail = result.stderr.trim()
+      if (!detail) detail = helper.stderrTail.trim()
       return { status: 500, error: detail ? `${text.failed}: ${detail.slice(0, 500)}` : text.failed }
     }
     let png
@@ -137,6 +304,12 @@ export function apply(ctx) {
     ctx.logger?.info?.('screenshot-send: capture route is inactive outside Windows')
     return
   }
+
+  const helper = createCaptureHelper(powershellPath())
+  // Warm up during plugin load: PowerShell startup, WinForms loading and the
+  // Add-Type compilation happen once here instead of inside the first click.
+  helper.start()
+  ctx.effect(() => () => helper.dispose(), 'screenshot-send: warm capture helper')
 
   let inFlight = false
 
@@ -177,7 +350,7 @@ export function apply(ctx) {
 
       inFlight = true
       try {
-        const outcome = await capture(locale)
+        const outcome = await capture(helper, locale)
         if (outcome.status === 204) {
           res.writeHead(204, { 'cache-control': 'no-store' })
           res.end()
